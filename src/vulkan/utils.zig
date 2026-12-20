@@ -1,0 +1,111 @@
+const vk = @import("vulkan");
+const media = @import("media");
+const h264 = media.codecs.h264;
+const PixelFormat = media.PixelFormat;
+
+pub fn chromaExtent(desc: PixelFormat.Descriptor, extent: vk.Extent2D) vk.Extent2D {
+    return .{
+        .width = @divCeil(extent.width, @as(u32, 1) << desc.log2_chroma_w),
+        .height = @divCeil(extent.height, @as(u32, 1) << desc.log2_chroma_h),
+    };
+}
+
+pub fn chromaRect(desc: PixelFormat.Descriptor, rect: vk.Rect2D) vk.Rect2D {
+    return .{
+        .offset = .{ .x = rect.offset.x >> desc.log2_chroma_w, .y = rect.offset.y >> desc.log2_chroma_h },
+        .extent = chromaExtent(desc, rect.extent),
+    };
+}
+
+pub fn planeAspect(plane: u2) vk.ImageAspectFlags {
+    return switch (plane) {
+        0 => .{ .plane_0 = true },
+        1 => .{ .plane_1 = true },
+        2 => .{ .plane_2 = true },
+        3 => unreachable,
+    };
+}
+
+pub fn getMemoryIndex(mem_props: *const vk.PhysicalDeviceMemoryProperties, mem_req: vk.MemoryRequirements, preferences: []const u32) ?u32 {
+    var bits = mem_req.memory_type_bits;
+    var prefer_id: usize = preferences.len;
+    var found_index: ?u32 = null;
+
+    while (bits != 0) {
+        const index = @ctz(bits);
+        const mem_property = mem_props.memory_types[index].property_flags.toInt();
+        for (0..preferences.len) |i| if (mem_property & preferences[i] == preferences[i]) {
+            if (i < prefer_id) {
+                prefer_id = i;
+                found_index = index;
+                break;
+            }
+        };
+
+        bits &= bits - 1;
+    }
+
+    return found_index;
+}
+
+pub fn h264ProfileFromSps(sps: *const h264.Sps) struct { vk.VideoDecodeH264ProfileInfoKHR, vk.VideoProfileInfoKHR } {
+    const chroma_subsampling = switch (sps.chroma_format_idc) {
+        .monochrome => vk.VideoChromaSubsamplingFlagsKHR{ .monochrome_khr = true },
+        .yuv420 => vk.VideoChromaSubsamplingFlagsKHR{ .@"420_khr" = true },
+        .yuv422 => vk.VideoChromaSubsamplingFlagsKHR{ .@"422_khr" = true },
+        .yuv444 => vk.VideoChromaSubsamplingFlagsKHR{ .@"444_khr" = true },
+    };
+
+    const h264_profile_info: vk.VideoDecodeH264ProfileInfoKHR = .{
+        .std_profile_idc = @fromBackingInt(@backingInt(sps.profile_idc)),
+        .picture_layout = .{ .interlaced_interleaved_lines_khr = !sps.flags.frame_mbs_only_flag },
+    };
+
+    const profile: vk.VideoProfileInfoKHR = .{
+        .video_codec_operation = .{ .decode_h264_khr = true },
+        .chroma_subsampling = chroma_subsampling,
+        .luma_bit_depth = .{
+            .@"8_khr" = sps.bit_depth_luma_minus8 == 0,
+            .@"10_khr" = sps.bit_depth_luma_minus8 == 2,
+            .@"12_khr" = sps.bit_depth_luma_minus8 == 4,
+        },
+        .chroma_bit_depth = .{
+            .@"8_khr" = sps.bit_depth_chroma_minus8 == 0,
+            .@"10_khr" = sps.bit_depth_chroma_minus8 == 2,
+            .@"12_khr" = sps.bit_depth_chroma_minus8 == 4,
+        },
+        .p_next = null,
+    };
+
+    return .{ h264_profile_info, profile };
+}
+
+pub fn getPixelFormat(format: vk.Format) PixelFormat {
+    return switch (format) {
+        .g8_b8r8_2plane_420_unorm => .nv12,
+        .g8_b8r8_2plane_422_unorm => .nv16,
+        .g8_b8r8_2plane_444_unorm => .nv24,
+        .g8_b8_r8_3plane_420_unorm => .yuv420p,
+        .g8_b8_r8_3plane_422_unorm => .yuv422p,
+        .g8_b8_r8_3plane_444_unorm => .yuv444p,
+        .g10x6_b10x6r10x6_2plane_420_unorm_3pack16 => .p010,
+        .g10x6_b10x6r10x6_2plane_422_unorm_3pack16 => .p210,
+        .g10x6_b10x6r10x6_2plane_444_unorm_3pack16 => .p410,
+        .g12x4_b12x4r12x4_2plane_420_unorm_3pack16 => .p012,
+        .g12x4_b12x4r12x4_2plane_422_unorm_3pack16 => .p212,
+        .g12x4_b12x4r12x4_2plane_444_unorm_3pack16 => .p412,
+        .g16_b16r16_2plane_420_unorm => .p016,
+        .g16_b16r16_2plane_422_unorm => .p216,
+        .g16_b16r16_2plane_444_unorm => .p416,
+        .g10x6_b10x6_r10x6_3plane_420_unorm_3pack16 => .yuv420p10msb,
+        .g10x6_b10x6_r10x6_3plane_422_unorm_3pack16 => .yuv422p10msb,
+        .g10x6_b10x6_r10x6_3plane_444_unorm_3pack16 => .yuv444p10msb,
+        .g12x4_b12x4_r12x4_3plane_420_unorm_3pack16 => .yuv420p12msb,
+        .g12x4_b12x4_r12x4_3plane_422_unorm_3pack16 => .yuv422p12msb,
+        .g12x4_b12x4_r12x4_3plane_444_unorm_3pack16 => .yuv444p12msb,
+        .g16_b16_r16_3plane_420_unorm => .yuv420p16,
+        .g16_b16_r16_3plane_422_unorm => .yuv422p16,
+        .g16_b16_r16_3plane_444_unorm => .yuv444p16,
+        else => .unknown,
+    };
+}

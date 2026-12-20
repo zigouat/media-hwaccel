@@ -1,0 +1,25 @@
+.{
+    .name = .media_hwaccel,
+    .version = "0.0.0",
+    .fingerprint = 0xc91ba7347974e4e2,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .vulkan = .{
+            .url = "git+https://github.com/Snektron/vulkan-zig?ref=zig-0.17-compat#5fdcec267c5fdfdb7d3618d5db0475372b17d3d1",
+            .hash = "vulkan-0.0.0-r7Ytx_uJAwBcp9ZoGQHwEQ0OWIfSErGulcgjKI8lZRPS",
+        },
+        .vulkan_headers = .{
+            .url = "https://github.com/KhronosGroup/Vulkan-Headers",
+            .hash = "N-V-__8AANQijAIBk0X9h300aGBfLjcmT7qddqrSulY18wfQ",
+        },
+        .media = .{
+            .url = "git+https://github.com/zigouat/media.git#d94c00cc3c7551b9ca44bc209d6847e49da1d7a5",
+            .hash = "media-0.3.0-qc-dCBP2AwBRiIzrSXSfpwoI33U4YmJyxN4Bb8yf8f76",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
