@@ -80,32 +80,52 @@ pub fn h264ProfileFromSps(sps: *const h264.Sps) struct { vk.VideoDecodeH264Profi
     return .{ h264_profile_info, profile };
 }
 
+/// Returns the pixel format of a multi-planar Vulkan format, or `.unknown`.
 pub fn getPixelFormat(format: vk.Format) PixelFormat {
-    return switch (format) {
-        .g8_b8r8_2plane_420_unorm => .nv12,
-        .g8_b8r8_2plane_422_unorm => .nv16,
-        .g8_b8r8_2plane_444_unorm => .nv24,
-        .g8_b8_r8_3plane_420_unorm => .yuv420p,
-        .g8_b8_r8_3plane_422_unorm => .yuv422p,
-        .g8_b8_r8_3plane_444_unorm => .yuv444p,
-        .g10x6_b10x6r10x6_2plane_420_unorm_3pack16 => .p010,
-        .g10x6_b10x6r10x6_2plane_422_unorm_3pack16 => .p210,
-        .g10x6_b10x6r10x6_2plane_444_unorm_3pack16 => .p410,
-        .g12x4_b12x4r12x4_2plane_420_unorm_3pack16 => .p012,
-        .g12x4_b12x4r12x4_2plane_422_unorm_3pack16 => .p212,
-        .g12x4_b12x4r12x4_2plane_444_unorm_3pack16 => .p412,
-        .g16_b16r16_2plane_420_unorm => .p016,
-        .g16_b16r16_2plane_422_unorm => .p216,
-        .g16_b16r16_2plane_444_unorm => .p416,
-        .g10x6_b10x6_r10x6_3plane_420_unorm_3pack16 => .yuv420p10msb,
-        .g10x6_b10x6_r10x6_3plane_422_unorm_3pack16 => .yuv422p10msb,
-        .g10x6_b10x6_r10x6_3plane_444_unorm_3pack16 => .yuv444p10msb,
-        .g12x4_b12x4_r12x4_3plane_420_unorm_3pack16 => .yuv420p12msb,
-        .g12x4_b12x4_r12x4_3plane_422_unorm_3pack16 => .yuv422p12msb,
-        .g12x4_b12x4_r12x4_3plane_444_unorm_3pack16 => .yuv444p12msb,
-        .g16_b16_r16_3plane_420_unorm => .yuv420p16,
-        .g16_b16_r16_3plane_422_unorm => .yuv422p16,
-        .g16_b16_r16_3plane_444_unorm => .yuv444p16,
-        else => .unknown,
-    };
+    inline for (format_table) |entry| if (entry[0] == format) return entry[1];
+    return .unknown;
+}
+
+/// Returns the multi-planar Vulkan format of a pixel format, or `.undefined` if Vulkan has none.
+///
+/// A view with this format covers the whole image; sample it through a `VkSamplerYcbcrConversion`.
+pub fn getVkFormat(pixel_format: PixelFormat) vk.Format {
+    inline for (format_table) |entry| if (entry[1] == pixel_format) return entry[0];
+    return .undefined;
+}
+
+// Shared by getPixelFormat and getVkFormat so both directions stay in step.
+const format_table = [_]struct { vk.Format, PixelFormat }{
+    .{ .g8_b8r8_2plane_420_unorm, .nv12 },
+    .{ .g8_b8r8_2plane_422_unorm, .nv16 },
+    .{ .g8_b8r8_2plane_444_unorm, .nv24 },
+    .{ .g8_b8_r8_3plane_420_unorm, .yuv420p },
+    .{ .g8_b8_r8_3plane_422_unorm, .yuv422p },
+    .{ .g8_b8_r8_3plane_444_unorm, .yuv444p },
+    .{ .g10x6_b10x6r10x6_2plane_420_unorm_3pack16, .p010 },
+    .{ .g10x6_b10x6r10x6_2plane_422_unorm_3pack16, .p210 },
+    .{ .g10x6_b10x6r10x6_2plane_444_unorm_3pack16, .p410 },
+    .{ .g12x4_b12x4r12x4_2plane_420_unorm_3pack16, .p012 },
+    .{ .g12x4_b12x4r12x4_2plane_422_unorm_3pack16, .p212 },
+    .{ .g12x4_b12x4r12x4_2plane_444_unorm_3pack16, .p412 },
+    .{ .g16_b16r16_2plane_420_unorm, .p016 },
+    .{ .g16_b16r16_2plane_422_unorm, .p216 },
+    .{ .g16_b16r16_2plane_444_unorm, .p416 },
+    .{ .g10x6_b10x6_r10x6_3plane_420_unorm_3pack16, .yuv420p10msb },
+    .{ .g10x6_b10x6_r10x6_3plane_422_unorm_3pack16, .yuv422p10msb },
+    .{ .g10x6_b10x6_r10x6_3plane_444_unorm_3pack16, .yuv444p10msb },
+    .{ .g12x4_b12x4_r12x4_3plane_420_unorm_3pack16, .yuv420p12msb },
+    .{ .g12x4_b12x4_r12x4_3plane_422_unorm_3pack16, .yuv422p12msb },
+    .{ .g12x4_b12x4_r12x4_3plane_444_unorm_3pack16, .yuv444p12msb },
+    .{ .g16_b16_r16_3plane_420_unorm, .yuv420p16 },
+    .{ .g16_b16_r16_3plane_422_unorm, .yuv422p16 },
+    .{ .g16_b16_r16_3plane_444_unorm, .yuv444p16 },
+};
+
+test "getVkFormat is the inverse of getPixelFormat" {
+    const std = @import("std");
+    inline for (format_table) |entry| {
+        try std.testing.expectEqual(entry[0], getVkFormat(getPixelFormat(entry[0])));
+    }
+    try std.testing.expectEqual(vk.Format.undefined, getVkFormat(.unknown));
 }

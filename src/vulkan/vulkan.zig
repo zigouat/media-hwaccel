@@ -6,3 +6,7 @@ pub const Frame = @import("frame.zig");
 pub const h264 = struct {
     pub const Decoder = @import("h264/decoder.zig");
 };
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

@@ -28,38 +28,25 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const exe = b.addExecutable(.{
-        .name = "media_hwaccel",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "media_hwaccel", .module = mod },
-            },
-        }),
-    });
-
-    b.installArtifact(exe);
-
-    const run_step = b.step("run", "Run the app");
-
     {
-        const run_cmd = b.addRunArtifact(exe);
-        run_step.dependOn(&run_cmd.step);
-        run_cmd.step.dependOn(b.getInstallStep());
-        run_cmd.addPassthruArgs();
-
         const mod_tests = b.addTest(.{ .root_module = mod });
         const run_mod_tests = b.addRunArtifact(mod_tests);
 
+        const vulkan_tests = b.addTest(.{ .root_module = vulkan_mod });
+        const run_vulkan_tests = b.addRunArtifact(vulkan_tests);
+
         const test_step = b.step("test", "Run tests");
         test_step.dependOn(&run_mod_tests.step);
+        test_step.dependOn(&run_vulkan_tests.step);
     }
 
     {
-        const examples = [_]struct { name: []const u8, file: []const u8 }{
-            .{ .name = "vulkan_h264_decode", .file = "examples/vulkan/h264_decode.zig" },
+        const examples = [_]struct { name: []const u8, file: []const u8, description: []const u8 }{
+            .{
+                .name = "vulkan_h264_decode",
+                .file = "examples/vulkan/h264_decode.zig",
+                .description = "Decode an H.264 file with Vulkan Video and dump the frames",
+            },
         };
 
         for (examples) |ex| {
@@ -81,10 +68,9 @@ pub fn build(b: *std.Build) void {
             b.installArtifact(example_exe);
 
             const ex_run_cmd = b.addRunArtifact(example_exe);
-            run_step.dependOn(b.getInstallStep());
             ex_run_cmd.addPassthruArgs();
 
-            const ex_run_step = b.step(ex.name, ex.file);
+            const ex_run_step = b.step(ex.name, ex.description);
             ex_run_step.dependOn(&ex_run_cmd.step);
         }
     }

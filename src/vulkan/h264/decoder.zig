@@ -314,7 +314,7 @@ const Session = struct {
 
         try session.createVideoSession(allocator, config);
         session.params = try session.createParameterSets(allocator, config.dev.dev_proxy, config.pps_params);
-        session.buffer = try session.createBuffer(config.dev.dev_proxy, &config.dev.mem_props, session.region_size);
+        session.buffer = try session.createBuffer(config.dev, session.region_size);
         try session.createDpbImages(allocator, config);
     }
 
@@ -348,7 +348,6 @@ const Session = struct {
             .offset = session.bitstreamOffset(region),
             .region_size = session.region_size,
             .size_alignment = session.caps.min_bitstream_buffer_size_alignment,
-            .non_coherent_atom_size = device.non_coherent_atom_size,
         }, access_unit, au_data);
     }
 
@@ -568,7 +567,7 @@ const Session = struct {
 
     fn resizeBuffer(session: *Session, device: *const Device, new_region_size: u64) !void {
         const region_size = session.alignRegionSize(new_region_size);
-        const new_buffer = try session.createBuffer(device.dev_proxy, &device.mem_props, region_size);
+        const new_buffer = try session.createBuffer(device, region_size);
         session.buffer.deinit(device.dev_proxy);
         session.buffer = new_buffer;
         session.region_size = region_size;
@@ -585,24 +584,20 @@ const Session = struct {
         return 2 * raw_size;
     }
 
-    fn createBuffer(
-        session: *const Session,
-        dev: vk.DeviceProxy,
-        mem_props: *const vk.PhysicalDeviceMemoryProperties,
-        region_size: u64,
-    ) !Buffer {
+    fn createBuffer(session: *const Session, device: *const Device, region_size: u64) !Buffer {
         const mem_preferences = &.{
             (vk.MemoryPropertyFlags{ .host_visible = true, .host_coherent = true, .device_local = true }).toInt(),
             (vk.MemoryPropertyFlags{ .host_visible = true, .host_coherent = true }).toInt(),
             (vk.MemoryPropertyFlags{ .host_visible = true }).toInt(),
         };
 
-        return .init(dev, .{
+        return .init(device.dev_proxy, .{
             .usage = .{ .video_decode_src_khr = true },
             .next = &vk.VideoProfileListInfoKHR{ .p_profiles = &.{session.profile}, .profile_count = 1 },
             .size = region_size * ring_size,
-            .memory_properties = mem_props,
+            .memory_properties = &device.mem_props,
             .memory_preferences = mem_preferences,
+            .non_coherent_atom_size = device.non_coherent_atom_size,
         });
     }
 
@@ -705,7 +700,6 @@ const BitstreamRegion = struct {
     offset: u64,
     region_size: u64,
     size_alignment: u64,
-    non_coherent_atom_size: u64,
 };
 
 // Copies the slices of `access_unit` into `dest` of the bitstream buffer, each prefixed by a start code.
@@ -727,16 +721,7 @@ fn writeBitstream(
     }
 
     @memset(region[access_unit.total_slice_size..aligned_size], 0);
-
-    if (!buffer.coherent) {
-        const start = std.mem.alignBackward(u64, dest.offset, dest.non_coherent_atom_size);
-        const end = @min(std.mem.alignForward(u64, dest.offset + aligned_size, dest.non_coherent_atom_size), buffer.mapped.len);
-        try vdev.flushMappedMemoryRanges(&.{.{
-            .memory = buffer.memory,
-            .offset = start,
-            .size = end - start,
-        }});
-    }
+    try buffer.flush(vdev, dest.offset, aligned_size);
 }
 
 const Image = struct {

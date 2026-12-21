@@ -133,10 +133,7 @@ pub fn readback(frame_dumper: *FrameDumper, frame: *Frame) ![]const u8 {
     _ = try vdev.waitForFences(&.{frame_dumper.fence}, .true, std.math.maxInt(u64));
     try vdev.resetFences(&.{frame_dumper.fence});
 
-    if (!frame_dumper.buffer.coherent) {
-        try vdev.invalidateMappedMemoryRanges(&.{.{ .memory = frame_dumper.buffer.memory, .offset = 0, .size = vk.WHOLE_SIZE }});
-    }
-
+    try frame_dumper.buffer.invalidate(vdev, 0, size);
     return frame_dumper.buffer.mapped[0..size];
 }
 
@@ -157,6 +154,7 @@ fn ensureCapacity(frame_dumper: *FrameDumper, size: u64) !void {
         .usage = .{ .transfer_dst = true },
         .memory_preferences = &mem_prefs,
         .memory_properties = &device.mem_props,
+        .non_coherent_atom_size = device.non_coherent_atom_size,
     });
     frame_dumper.capacity = size;
 }

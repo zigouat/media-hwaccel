@@ -167,3 +167,40 @@ pub fn getUVVisibleRect(frame: *const Frame) vk.Rect2D {
     const format_info = frame.format.descriptor();
     return utils.chromaRect(format_info, frame.visible_rect);
 }
+
+/// Returns the format of a view of one plane, or `.undefined` if the plane doesn't exist.
+///
+/// Luma and planar chroma planes are single-component (`r8_unorm`, `r10x6_unorm_pack16`, ...),
+/// the interleaved chroma plane of a semi-planar format has two (`r8g8_unorm`, ...).
+/// Use it with `utils.planeAspect(plane)` as the view's aspect.
+pub fn planeFormat(frame: *const Frame, plane: u2) vk.Format {
+    const desc = frame.format.descriptor();
+    if (desc.layout == .interleaved or plane >= desc.planeCount()) return .undefined;
+
+    const two_components = desc.layout == .semi_planar and plane == 1;
+    return switch (desc.bit_depth_minus8) {
+        0 => if (two_components) .r8g8_unorm else .r8_unorm,
+        // Vulkan has 10 and 12-bit plane formats only with the samples in the high bits.
+        2 => if (!desc.msb_aligned) .undefined else if (two_components) .r10x6g10x6_unorm_2pack16 else .r10x6_unorm_pack16,
+        4 => if (!desc.msb_aligned) .undefined else if (two_components) .r12x4g12x4_unorm_2pack16 else .r12x4_unorm_pack16,
+        8 => if (two_components) .r16g16_unorm else .r16_unorm,
+        else => .undefined,
+    };
+}
+
+test "Framme.planeFormat" {
+    var frame: Frame = .unset;
+    frame.format = .nv12;
+    try std.testing.expectEqual(vk.Format.r8_unorm, frame.planeFormat(0));
+    try std.testing.expectEqual(vk.Format.r8g8_unorm, frame.planeFormat(1));
+    try std.testing.expectEqual(vk.Format.undefined, frame.planeFormat(2));
+
+    frame.format = .p010;
+    try std.testing.expectEqual(vk.Format.r10x6g10x6_unorm_2pack16, frame.planeFormat(1));
+
+    frame.format = .yuv420p12msb;
+    try std.testing.expectEqual(vk.Format.r12x4_unorm_pack16, frame.planeFormat(2));
+
+    frame.format = .yuv420p10;
+    try std.testing.expectEqual(vk.Format.undefined, frame.planeFormat(0));
+}
