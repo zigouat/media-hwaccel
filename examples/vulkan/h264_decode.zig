@@ -55,22 +55,3 @@ pub fn main(init: std.process.Init) !void {
         frame.release();
     }
 }
-
-fn findGpu(allocator: std.mem.Allocator, instance: vk.InstanceProxy) !vk.PhysicalDevice {
-    var count: u32 = 0;
-
-    _ = try instance.enumeratePhysicalDevices(&count, null);
-    const pdevs = try allocator.alloc(vk.PhysicalDevice, count);
-    defer allocator.free(pdevs);
-
-    if (try instance.enumeratePhysicalDevices(&count, pdevs.ptr) != .success) {
-        return error.EnumeratePhysicalDevicesFailed;
-    }
-
-    for (pdevs) |pdev| {
-        const props = instance.getPhysicalDeviceProperties(pdev);
-        if (props.device_type == .discrete_gpu or props.device_type == .integrated_gpu) return pdev;
-    }
-
-    return error.NoDiscreteGpu;
-}

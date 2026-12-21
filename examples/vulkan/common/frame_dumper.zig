@@ -7,6 +7,7 @@ const Io = std.Io;
 const utils = media_hwaccel.vulkan.utils;
 const Device = media_hwaccel.vulkan.Device;
 const Frame = media_hwaccel.vulkan.Frame;
+const Buffer = media_hwaccel.vulkan.Buffer;
 
 device: *const Device,
 dir: ?Io.Dir,
@@ -14,16 +15,13 @@ counter: u32,
 pool: vk.CommandPool,
 cmd: vk.CommandBuffer,
 fence: vk.Fence,
-buffer: vk.Buffer,
-memory: vk.DeviceMemory,
-mapped: [*]const u8,
+buffer: Buffer,
 capacity: u64,
 
 pub fn init(frame_dumper: *FrameDumper, io: Io, device: *const Device, path: ?[]const u8) !void {
     const vdev = device.dev_proxy;
     frame_dumper.device = device;
-    frame_dumper.buffer = .null;
-    frame_dumper.memory = .null;
+    frame_dumper.buffer = .unset;
     frame_dumper.capacity = 0;
 
     frame_dumper.counter = 0;
@@ -55,7 +53,7 @@ pub fn dump(frame_dumper: *FrameDumper, io: Io, frame: *Frame) !void {
     const data = try frame_dumper.readback(frame);
 
     var name_buf: [32]u8 = undefined;
-    const name = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.nv12", .{frame_dumper.counter});
+    const name = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.{s}", .{ frame_dumper.counter, @tagName(frame.format) });
     try dir.writeFile(io, .{ .sub_path = name, .data = data });
     frame_dumper.counter += 1;
 }
@@ -100,7 +98,7 @@ pub fn readback(frame_dumper: *FrameDumper, frame: *Frame) ![]const u8 {
     vdev.cmdCopyImageToBuffer2(cmd, &.{
         .src_image = frame.image,
         .src_image_layout = .transfer_src_optimal,
-        .dst_buffer = frame_dumper.buffer,
+        .dst_buffer = frame_dumper.buffer.buffer,
         .region_count = format_desc.planeCount(),
         .p_regions = &regions,
     });
@@ -114,7 +112,7 @@ pub fn readback(frame_dumper: *FrameDumper, frame: *Frame) ![]const u8 {
             .dst_access_mask = .{ .host_read = true },
             .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .buffer = frame_dumper.buffer,
+            .buffer = frame_dumper.buffer.buffer,
             .offset = 0,
             .size = vk.WHOLE_SIZE,
         }},
@@ -135,40 +133,37 @@ pub fn readback(frame_dumper: *FrameDumper, frame: *Frame) ![]const u8 {
     _ = try vdev.waitForFences(&.{frame_dumper.fence}, .true, std.math.maxInt(u64));
     try vdev.resetFences(&.{frame_dumper.fence});
 
-    return frame_dumper.mapped[0..size];
+    if (!frame_dumper.buffer.coherent) {
+        try vdev.invalidateMappedMemoryRanges(&.{.{ .memory = frame_dumper.buffer.memory, .offset = 0, .size = vk.WHOLE_SIZE }});
+    }
+
+    return frame_dumper.buffer.mapped[0..size];
 }
 
 fn ensureCapacity(frame_dumper: *FrameDumper, size: u64) !void {
     if (size <= frame_dumper.capacity) return;
-    frame_dumper.releaseBuffer();
-
     const device = frame_dumper.device;
     const vdev = device.dev_proxy;
-    frame_dumper.buffer = try vdev.createBuffer(&.{
+    frame_dumper.buffer.deinit(vdev);
+
+    // Cached memory makes host reads fast; fall back to whatever host-visible memory exists.
+    const mem_prefs = [_]u32{
+        (vk.MemoryPropertyFlags{ .host_visible = true, .host_coherent = true, .host_cached = true }).toInt(),
+        (vk.MemoryPropertyFlags{ .host_visible = true, .host_cached = true }).toInt(),
+        (vk.MemoryPropertyFlags{ .host_visible = true }).toInt(),
+    };
+    frame_dumper.buffer = try .init(vdev, Buffer.InitConfig{
         .size = size,
         .usage = .{ .transfer_dst = true },
-        .sharing_mode = .exclusive,
-    }, null);
-    errdefer frame_dumper.releaseBuffer();
-
-    const reqs = vdev.getBufferMemoryRequirements(frame_dumper.buffer);
-    const mem_type = findMemoryType(&device.mem_props, reqs.memory_type_bits, .{ .host_visible = true, .host_coherent = true, .host_cached = true }) orelse
-        findMemoryType(&device.mem_props, reqs.memory_type_bits, .{ .host_visible = true, .host_coherent = true }) orelse
-        return error.NoHostVisibleMemory;
-
-    frame_dumper.memory = try vdev.allocateMemory(&.{ .allocation_size = reqs.size, .memory_type_index = mem_type }, null);
-    try vdev.bindBufferMemory(frame_dumper.buffer, frame_dumper.memory, 0);
-    const mapped = try vdev.mapMemory(frame_dumper.memory, 0, vk.WHOLE_SIZE, .{});
-    frame_dumper.mapped = @ptrCast(mapped.?);
+        .memory_preferences = &mem_prefs,
+        .memory_properties = &device.mem_props,
+    });
     frame_dumper.capacity = size;
 }
 
 fn releaseBuffer(frame_dumper: *FrameDumper) void {
     const vdev = frame_dumper.device.dev_proxy;
-    if (frame_dumper.memory != .null) vdev.freeMemory(frame_dumper.memory, null);
-    if (frame_dumper.buffer != .null) vdev.destroyBuffer(frame_dumper.buffer, null);
-    frame_dumper.memory = .null;
-    frame_dumper.buffer = .null;
+    frame_dumper.buffer.deinit(vdev);
     frame_dumper.capacity = 0;
 }
 
@@ -181,12 +176,4 @@ fn planeRegion(aspect: vk.ImageAspectFlags, offset: u64, rect: vk.Rect2D) vk.Buf
         .image_offset = .{ .x = rect.offset.x, .y = rect.offset.y, .z = 0 },
         .image_extent = .{ .width = rect.extent.width, .height = rect.extent.height, .depth = 1 },
     };
-}
-
-fn findMemoryType(props: *const vk.PhysicalDeviceMemoryProperties, type_bits: u32, flags: vk.MemoryPropertyFlags) ?u32 {
-    for (props.memory_types[0..props.memory_type_count], 0..) |mem_type, i| {
-        const allowed = type_bits & (@as(u32, 1) << @intCast(i)) != 0;
-        if (allowed and mem_type.property_flags.toInt() & flags.toInt() == flags.toInt()) return @intCast(i);
-    }
-    return null;
 }

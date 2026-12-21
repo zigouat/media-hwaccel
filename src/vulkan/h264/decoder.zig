@@ -2,6 +2,7 @@ const std = @import("std");
 const vk = @import("vulkan");
 const utils = @import("../utils.zig");
 const Device = @import("../device.zig");
+const Buffer = @import("../buffer.zig");
 const h264 = @import("media").codecs.h264;
 const ImagePool = @import("../image_pool.zig");
 const Frame = @import("../frame.zig");
@@ -36,6 +37,107 @@ pending_access_unit: PendingAccessUnit,
 image_pool: ImagePool,
 timeline_sem: vk.Semaphore,
 sem_value: u64,
+
+pub const Iterator = struct {
+    dec: *Decoder,
+
+    pub fn init(dec: *Decoder) Iterator {
+        return Iterator{ .dec = dec };
+    }
+
+    pub fn next(it: *Iterator) !?*Frame {
+        const dec = it.dec;
+        const dpb = &dec.dpb;
+        const oldest = blk: {
+            while (true) break :blk dpb.nextOutput(&dec.session.sps) orelse {
+                if (try it.decodePending()) continue;
+                return null;
+            };
+        };
+
+        var frame: *Frame = undefined;
+        if (dec.session.caps.decode_flags.dpb_and_output_distinct_khr) {
+            frame = dec.session.dst_images[oldest].?;
+            dec.session.dst_images[oldest] = null;
+        } else {
+            frame = try it.dec.image_pool.acquire();
+            errdefer frame.release();
+
+            const cmd_buffer_idx = @as(usize, ring_size) + dec.transfer_cmd_buffer_idx;
+            const cmd_buffer = try dec.beginCommandBuffer(cmd_buffer_idx);
+            dec.enqueueCopyCommands(cmd_buffer, &it.dec.session.dpb_images, oldest, frame);
+            try dec.submit(.{ .cmd_buffer_idx = cmd_buffer_idx, .stage = .{ .copy = true }, .frame = frame });
+            dec.transfer_cmd_buffer_idx +%= 1;
+        }
+
+        dec.dpb.markOutputDone(oldest);
+        frame.pts = dpb.slots[oldest].pts;
+        return frame;
+    }
+
+    fn decodePending(it: *Iterator) !bool {
+        const dec = it.dec;
+        if (dec.pending_access_unit.data.len == 0) return false;
+        errdefer dec.pending_access_unit = .none;
+
+        const consumed = try dec.decodeInternal(dec.pending_access_unit.data, dec.pending_access_unit.pts);
+        if (consumed) it.dec.pending_access_unit = .none;
+        return true;
+    }
+};
+
+pub fn init(allocator: std.mem.Allocator, device: *const Device) !Decoder {
+    var dec: Decoder = .{
+        .allocator = allocator,
+        .dev = device,
+        .vdev = device.dev_proxy,
+        .session = Session.unset,
+        .command_buffers = undefined,
+        .command_pool = .null,
+        .image_pool = .unset,
+        .timeline_sem = .null,
+        .sem_value = 0,
+        .reset_params = false,
+        .cmd_buffer_sem = @splat(0),
+        .cmd_buffer_idx = 0,
+        .transfer_cmd_buffer_idx = 0,
+        .dpb = h264.DPB.unset,
+        .poc_decoder = .init,
+        .access_unit = .init,
+        .sps_params = @splat(&.{}),
+        .pps_params = .empty,
+        .sps_updated = 0,
+        .pending_access_unit = .none,
+    };
+    try dec.initDevice();
+    return dec;
+}
+
+pub fn deinit(dec: *Decoder) void {
+    const allocator = dec.allocator;
+    dec.access_unit.deinit(allocator);
+    for (dec.sps_params) |sps_bytes| allocator.free(sps_bytes);
+    dec.pps_params.deinit(allocator);
+    dec.deinitSession();
+    dec.image_pool.deinit();
+    dec.deinitDevice();
+}
+
+/// Decodes an access unit. The returned iterator yields zero or more frames in display order and
+/// must be fully drained before calling `decode` again.
+/// `pts` is opaque to the decoder: it is carried to the frame decoded from this access unit (`frame.pts`).
+/// Pass `no_pts` when the access unit has no timestamp.
+pub fn decode(dec: *Decoder, access_unit: []const u8, pts: i64) !Iterator {
+    std.debug.assert(dec.pending_access_unit.data.len == 0);
+
+    if (!try dec.decodeInternal(access_unit, pts)) dec.pending_access_unit = .{ .data = access_unit, .pts = pts };
+    return Iterator{ .dec = dec };
+}
+
+pub fn flush(dec: *Decoder) Iterator {
+    dec.dpb.flush();
+    return .init(dec);
+}
 
 const Caps = struct {
     flags: vk.VideoCapabilityFlagsKHR,
@@ -220,7 +322,7 @@ const Session = struct {
     }
 
     fn writeAccessUnit(session: *const Session, device: *const Device, access_unit: *const AccessUnit, au_data: []const u8, region: u32) !void {
-        try session.buffer.writeAccessUnit(device.dev_proxy, .{
+        try writeBitstream(&session.buffer, device.dev_proxy, .{
             .offset = session.bitstreamOffset(region),
             .region_size = session.region_size,
             .size_alignment = session.caps.min_bitstream_buffer_size_alignment,
@@ -577,102 +679,43 @@ const Session = struct {
     }
 };
 
-const Buffer = struct {
-    vk_buffer: vk.Buffer,
-    memory: vk.DeviceMemory,
-    mapped: []u8,
-    coherent: bool,
-
-    const unset: Buffer = .{
-        .vk_buffer = .null,
-        .memory = .null,
-        .mapped = &[_]u8{},
-        .coherent = false,
-    };
-
-    const InitConfig = struct {
-        usage: vk.BufferUsageFlags,
-        size: u64,
-        memory_properties: *const vk.PhysicalDeviceMemoryProperties,
-        memory_preferences: []const u32,
-        next: ?*const anyopaque = null,
-    };
-
-    fn init(vdev: vk.DeviceProxy, config: InitConfig) !Buffer {
-        const vk_buffer = try vdev.createBuffer(&.{
-            .usage = config.usage,
-            .p_next = config.next,
-            .size = config.size,
-            .sharing_mode = .exclusive,
-        }, null);
-        errdefer vdev.destroyBuffer(vk_buffer, null);
-
-        const memories = config.memory_properties;
-        const mem_reqs = vdev.getBufferMemoryRequirements(vk_buffer);
-        const index = utils.getMemoryIndex(memories, mem_reqs, config.memory_preferences) orelse return error.NoHostVisibleMemory;
-
-        const memory = try vdev.allocateMemory(&.{
-            .allocation_size = mem_reqs.size,
-            .memory_type_index = index,
-        }, null);
-        errdefer vdev.freeMemory(memory, null);
-
-        try vdev.bindBufferMemory(vk_buffer, memory, 0);
-        const mapped_memory = try vdev.mapMemory(memory, 0, mem_reqs.size, .{}) orelse
-            return error.MapMemoryFailed;
-
-        return .{
-            .vk_buffer = vk_buffer,
-            .memory = memory,
-            .mapped = @as([*]u8, @ptrCast(mapped_memory))[0..mem_reqs.size],
-            .coherent = memories.memory_types[index].property_flags.host_coherent,
-        };
-    }
-
-    fn deinit(self: *Buffer, vdev: vk.DeviceProxy) void {
-        if (self.mapped.len != 0) vdev.unmapMemory(self.memory);
-        if (self.memory != .null) vdev.freeMemory(self.memory, null);
-        if (self.vk_buffer != .null) vdev.destroyBuffer(self.vk_buffer, null);
-        self.* = Buffer.unset;
-    }
-
-    const Region = struct {
-        offset: u64,
-        region_size: u64,
-        size_alignment: u64,
-        non_coherent_atom_size: u64,
-    };
-
-    fn writeAccessUnit(
-        buffer: *const Buffer,
-        vdev: vk.DeviceProxy,
-        dest: Region,
-        access_unit: *const AccessUnit,
-        au_data: []const u8,
-    ) !void {
-        const region = buffer.mapped[dest.offset..][0..dest.region_size];
-        const aligned_size = std.mem.alignForward(u64, access_unit.total_slice_size, dest.size_alignment);
-        if (aligned_size > region.len) return error.BufferTooSmall;
-
-        for (access_unit.slice_lens.items, access_unit.slice_offsets.items) |slice, dest_offset| {
-            const offset, const size = slice;
-            @memcpy(region[dest_offset..][0..3], &[_]u8{ 0, 0, 1 });
-            @memcpy(region[dest_offset + 3 ..][0..size], au_data[offset .. offset + size]);
-        }
-
-        @memset(region[access_unit.total_slice_size..aligned_size], 0);
-
-        if (!buffer.coherent) {
-            const start = std.mem.alignBackward(u64, dest.offset, dest.non_coherent_atom_size);
-            const end = @min(std.mem.alignForward(u64, dest.offset + aligned_size, dest.non_coherent_atom_size), buffer.mapped.len);
-            try vdev.flushMappedMemoryRanges(&.{.{
-                .memory = buffer.memory,
-                .offset = start,
-                .size = end - start,
-            }});
-        }
-    }
+const BitstreamRegion = struct {
+    offset: u64,
+    region_size: u64,
+    size_alignment: u64,
+    non_coherent_atom_size: u64,
 };
+
+// Copies the slices of `access_unit` into `dest` of the bitstream buffer, each prefixed by a start code.
+fn writeBitstream(
+    buffer: *const Buffer,
+    vdev: vk.DeviceProxy,
+    dest: BitstreamRegion,
+    access_unit: *const AccessUnit,
+    au_data: []const u8,
+) !void {
+    const region = buffer.mapped[dest.offset..][0..dest.region_size];
+    const aligned_size = std.mem.alignForward(u64, access_unit.total_slice_size, dest.size_alignment);
+    if (aligned_size > region.len) return error.BufferTooSmall;
+
+    for (access_unit.slice_lens.items, access_unit.slice_offsets.items) |slice, dest_offset| {
+        const offset, const size = slice;
+        @memcpy(region[dest_offset..][0..3], &[_]u8{ 0, 0, 1 });
+        @memcpy(region[dest_offset + 3 ..][0..size], au_data[offset .. offset + size]);
+    }
+
+    @memset(region[access_unit.total_slice_size..aligned_size], 0);
+
+    if (!buffer.coherent) {
+        const start = std.mem.alignBackward(u64, dest.offset, dest.non_coherent_atom_size);
+        const end = @min(std.mem.alignForward(u64, dest.offset + aligned_size, dest.non_coherent_atom_size), buffer.mapped.len);
+        try vdev.flushMappedMemoryRanges(&.{.{
+            .memory = buffer.memory,
+            .offset = start,
+            .size = end - start,
+        }});
+    }
+}
 
 const Image = struct {
     image: vk.Image,
@@ -685,24 +728,24 @@ const Image = struct {
         decode,
         transfer,
 
-        fn toLayout(self: Stage) vk.ImageLayout {
-            return switch (self) {
+        fn toLayout(stage: Stage) vk.ImageLayout {
+            return switch (stage) {
                 .none => .undefined,
                 .decode => .video_decode_dpb_khr,
                 .transfer => .transfer_src_optimal,
             };
         }
 
-        fn accessMask(self: Stage) vk.AccessFlags2 {
-            return switch (self) {
+        fn accessMask(stage: Stage) vk.AccessFlags2 {
+            return switch (stage) {
                 .none => .{},
                 .decode => .{ .video_decode_write_khr = true, .video_decode_read_khr = true },
                 .transfer => .{ .transfer_read = true },
             };
         }
 
-        fn stageMask(self: Stage) vk.PipelineStageFlags2 {
-            return switch (self) {
+        fn stageMask(stage: Stage) vk.PipelineStageFlags2 {
+            return switch (stage) {
                 .none => .{},
                 .decode => .{ .video_decode_khr = true },
                 .transfer => .{ .copy = true },
@@ -712,11 +755,11 @@ const Image = struct {
 
     const unset: Image = .{ .image = .null, .memory = .null, .view = .null, .stage = @splat(.none) };
 
-    fn deinit(self: *Image, vdev: vk.DeviceProxy) void {
-        if (self.view != .null) vdev.destroyImageView(self.view, null);
-        if (self.memory != .null) vdev.freeMemory(self.memory, null);
-        if (self.image != .null) vdev.destroyImage(self.image, null);
-        self.* = Image.unset;
+    fn deinit(image: *Image, vdev: vk.DeviceProxy) void {
+        if (image.view != .null) vdev.destroyImageView(image.view, null);
+        if (image.memory != .null) vdev.freeMemory(image.memory, null);
+        if (image.image != .null) vdev.destroyImage(image.image, null);
+        image.* = Image.unset;
     }
 
     fn toImageBarrier(image: *Image, dst_stage: Stage, index: usize) vk.ImageMemoryBarrier2 {
@@ -797,9 +840,9 @@ const AccessUnit = struct {
         .total_slice_size = 0,
     };
 
-    fn deinit(self: *AccessUnit, allocator: std.mem.Allocator) void {
-        self.slice_lens.deinit(allocator);
-        self.slice_offsets.deinit(allocator);
+    fn deinit(access_unit: *AccessUnit, allocator: std.mem.Allocator) void {
+        access_unit.slice_lens.deinit(allocator);
+        access_unit.slice_offsets.deinit(allocator);
     }
 
     fn reset(access_unit: *AccessUnit) void {
@@ -879,107 +922,6 @@ const PictureDecodeInfo = struct {
         };
     }
 };
-
-pub const Iterator = struct {
-    dec: *Decoder,
-
-    pub fn init(dec: *Decoder) Iterator {
-        return Iterator{ .dec = dec };
-    }
-
-    pub fn next(it: *Iterator) !?*Frame {
-        const dec = it.dec;
-        const dpb = &dec.dpb;
-        const oldest = blk: {
-            while (true) break :blk dpb.nextOutput(&dec.session.sps) orelse {
-                if (try it.decodePending()) continue;
-                return null;
-            };
-        };
-
-        var frame: *Frame = undefined;
-        if (dec.session.caps.decode_flags.dpb_and_output_distinct_khr) {
-            frame = dec.session.dst_images[oldest].?;
-            dec.session.dst_images[oldest] = null;
-        } else {
-            frame = try it.dec.image_pool.acquire();
-            errdefer frame.release();
-
-            const cmd_buffer_idx = @as(usize, ring_size) + dec.transfer_cmd_buffer_idx;
-            const cmd_buffer = try dec.beginCommandBuffer(cmd_buffer_idx);
-            dec.enqueueCopyCommands(cmd_buffer, &it.dec.session.dpb_images, oldest, frame);
-            try dec.submit(.{ .cmd_buffer_idx = cmd_buffer_idx, .stage = .{ .copy = true }, .frame = frame });
-            dec.transfer_cmd_buffer_idx +%= 1;
-        }
-
-        dec.dpb.markOutputDone(oldest);
-        frame.pts = dpb.slots[oldest].pts;
-        return frame;
-    }
-
-    fn decodePending(it: *Iterator) !bool {
-        const dec = it.dec;
-        if (dec.pending_access_unit.data.len == 0) return false;
-        errdefer dec.pending_access_unit = .none;
-
-        const consumed = try dec.decodeInternal(dec.pending_access_unit.data, dec.pending_access_unit.pts);
-        if (consumed) it.dec.pending_access_unit = .none;
-        return true;
-    }
-};
-
-pub fn init(allocator: std.mem.Allocator, device: *const Device) !Decoder {
-    var dec: Decoder = .{
-        .allocator = allocator,
-        .dev = device,
-        .vdev = device.dev_proxy,
-        .session = Session.unset,
-        .command_buffers = undefined,
-        .command_pool = .null,
-        .image_pool = .unset,
-        .timeline_sem = .null,
-        .sem_value = 0,
-        .reset_params = false,
-        .cmd_buffer_sem = @splat(0),
-        .cmd_buffer_idx = 0,
-        .transfer_cmd_buffer_idx = 0,
-        .dpb = h264.DPB.unset,
-        .poc_decoder = .init,
-        .access_unit = .init,
-        .sps_params = @splat(&.{}),
-        .pps_params = .empty,
-        .sps_updated = 0,
-        .pending_access_unit = .none,
-    };
-    try dec.initDevice();
-    return dec;
-}
-
-pub fn deinit(dec: *Decoder) void {
-    const allocator = dec.allocator;
-    dec.access_unit.deinit(allocator);
-    for (dec.sps_params) |sps_bytes| allocator.free(sps_bytes);
-    dec.pps_params.deinit(allocator);
-    dec.deinitSession();
-    dec.image_pool.deinit();
-    dec.deinitDevice();
-}
-
-/// Decodes an access unit. The returned iterator yields zero or more frames in display order and
-/// must be fully drained before calling `decode` again.
-/// `pts` is opaque to the decoder: it is carried to the frame decoded from this access unit (`frame.pts`).
-/// Pass `no_pts` when the access unit has no timestamp.
-pub fn decode(dec: *Decoder, access_unit: []const u8, pts: i64) !Iterator {
-    std.debug.assert(dec.pending_access_unit.data.len == 0);
-
-    if (!try dec.decodeInternal(access_unit, pts)) dec.pending_access_unit = .{ .data = access_unit, .pts = pts };
-    return Iterator{ .dec = dec };
-}
-
-pub fn flush(dec: *Decoder) Iterator {
-    dec.dpb.flush();
-    return .init(dec);
-}
 
 const PendingAccessUnit = struct {
     data: []const u8,
@@ -1305,7 +1247,7 @@ fn enqueueDecodeCommands(
     if (reset_session) dec.vdev.cmdControlVideoCodingKHR(command_buffer, &.{ .flags = .{ .reset_khr = true } });
 
     dec.vdev.cmdDecodeVideoKHR(command_buffer, &.{
-        .src_buffer = dec.session.buffer.vk_buffer,
+        .src_buffer = dec.session.buffer.buffer,
         .src_buffer_offset = dec.session.bitstreamOffset(dec.cmd_buffer_idx),
         .src_buffer_range = std.mem.alignForward(u64, dec.access_unit.total_slice_size, dec.session.caps.min_bitstream_buffer_size_alignment),
         .dst_picture_resource = decode_info.dst_pic_res_info,
