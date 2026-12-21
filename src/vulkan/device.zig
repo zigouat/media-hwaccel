@@ -1,3 +1,7 @@
+//! A Vulkan device with the video and transfer queues the codecs need.
+//!
+//! Codecs keep a pointer to the device: it must outlive them.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const vk = @import("vulkan");
@@ -173,6 +177,9 @@ pub fn create(device: *Device, config: CreateConfig) !void {
     });
 }
 
+/// Destroys the device and instance made by `create`.
+///
+/// Not for a device set up with `init`: its instance and device belong to the caller.
 pub fn destroy(device: *Device) void {
     device.dev_proxy.destroyDevice(null);
     device.vki.destroyInstance(device.instance, null);

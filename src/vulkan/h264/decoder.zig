@@ -1,3 +1,11 @@
+//! H.264 decoder on Vulkan Video.
+//!
+//! - The decoder keeps a pointer to its `Device`, which must outlive it.
+//! - The decoder must not move after the first `decode`: frames point into its image pool.
+//! - Everything obtained from the decoder (frames, image views, GPU work on them) must be released
+//!   or finished before `deinit`, which destroys every pool image, held or not.
+//! - Teardown never fails: `deinit` and `Frame.release` return `void` and may block on the GPU.
+
 const std = @import("std");
 const vk = @import("vulkan");
 const utils = @import("../utils.zig");
@@ -38,6 +46,7 @@ image_pool: ImagePool,
 timeline_sem: vk.Semaphore,
 sem_value: u64,
 
+/// Yields decoded frames in display order. Returned by `decode` and `flush`.
 pub const Iterator = struct {
     dec: *Decoder,
 
@@ -45,6 +54,9 @@ pub const Iterator = struct {
         return Iterator{ .dec = dec };
     }
 
+    /// Returns the next frame, or `null` once drained.
+    ///
+    /// The frame is the caller's until `Frame.release`; see `Frame` for how to access it on the GPU.
     pub fn next(it: *Iterator) !?*Frame {
         const dec = it.dec;
         const dpb = &dec.dpb;
@@ -86,6 +98,9 @@ pub const Iterator = struct {
     }
 };
 
+/// Creates a decoder on `device`.
+///
+/// The video session is created on the first IDR.
 pub fn init(allocator: std.mem.Allocator, device: *const Device) !Decoder {
     var dec: Decoder = .{
         .allocator = allocator,
@@ -123,8 +138,12 @@ pub fn deinit(dec: *Decoder) void {
     dec.deinitDevice();
 }
 
-/// Decodes an access unit. The returned iterator yields zero or more frames in display order and
-/// must be fully drained before calling `decode` again.
+/// Decodes an access unit.
+///
+/// The returned iterator yields zero or more frames in display order and must be fully drained
+/// before calling `decode` again (checked in safe builds only).
+/// `access_unit` must stay alive until the iterator is drained: when the DPB is full, it is kept
+/// and decoded during the drain.
 /// `pts` is opaque to the decoder: it is carried to the frame decoded from this access unit (`frame.pts`).
 /// Pass `no_pts` when the access unit has no timestamp.
 pub fn decode(dec: *Decoder, access_unit: []const u8, pts: i64) !Iterator {
@@ -134,6 +153,9 @@ pub fn decode(dec: *Decoder, access_unit: []const u8, pts: i64) !Iterator {
     return Iterator{ .dec = dec };
 }
 
+/// Outputs the pictures still held in the DPB, at the end of the stream.
+///
+/// Drain the iterator before calling `decode` again.
 pub fn flush(dec: *Decoder) Iterator {
     dec.dpb.flush();
     return .init(dec);

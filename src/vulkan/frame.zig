@@ -1,3 +1,16 @@
+//! A video image owned by a codec's image pool, with a timeline semaphore that orders its GPU uses.
+//!
+//! Every user of a frame, the codec included, follows this contract:
+//! - wait on `semaphoreWaitInfo` with the stages of your first access to the image;
+//! - start the barrier before that access from the same stages, with no source access, and
+//!   `layout` as the old layout;
+//! - signal `semaphoreSignalInfo` with the stages of every access you made (`.all_commands` if unsure);
+//! - call `markSubmitted` right after the submit.
+//!
+//! A frame can then be released before your GPU work on it has finished.
+//! At most 32 frames can be held at once: the pool returns `error.NoFreeImage` past that.
+//! A frame is single-owner and must not be shared between threads.
+
 const std = @import("std");
 const vk = @import("vulkan");
 const utils = @import("utils.zig");
@@ -96,6 +109,7 @@ pub fn deinit(frame: *Frame, vdev: vk.DeviceProxy) void {
     frame.* = .unset;
 }
 
+/// Returns the frame to its pool.
 pub fn release(frame: *Frame) void {
     frame.pool.release(frame.index);
 }
