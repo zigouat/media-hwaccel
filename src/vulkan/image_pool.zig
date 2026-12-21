@@ -118,6 +118,8 @@ pub fn acquire(pool: *ImagePool) !*Frame {
     if (idx >= pool.entries.len) return error.NoFreeImage;
     const entry = &pool.entries[idx];
     if (entry.frame.image == .null) try pool.createEntry(entry, @intCast(idx));
+    entry.frame.pool = pool;
+    entry.frame.index = idx;
 
     pool.mask |= @as(u32, 1) << @intCast(idx);
     return &entry.frame;
@@ -187,4 +189,49 @@ fn waitForFrame(dev_proxy: vk.DeviceProxy, frame: *Frame) void {
         .p_semaphores = &.{frame.sem},
         .p_values = &.{frame.sem_value},
     }, std.math.maxInt(u64)) catch {};
+}
+
+const testing = @import("std").testing;
+
+fn testImagePool() ImagePool {
+    var pool = ImagePool{
+        .device = undefined,
+        .entries = @splat(.unset),
+        .format = undefined,
+        .extent = undefined,
+        .visible_rect = undefined,
+        .profile = undefined,
+        .queue_count = 0,
+        .queue_families = @splat(0),
+        .mask = 0,
+        .retired_mask = 0,
+        .usage = .{},
+    };
+
+    // Mark all entries as allocated to simulate a full pool
+    for (&pool.entries) |*entry| entry.frame.image = @fromBackingInt(100);
+    return pool;
+}
+
+test "ImagePool.acquire: acquire a frame from the pool" {
+    var pool = testImagePool();
+    const frame = try pool.acquire();
+    try testing.expectEqual(0, frame.index);
+    try testing.expectEqual(1, pool.mask);
+
+    const frame2 = try pool.acquire();
+    try testing.expectEqual(3, pool.mask);
+
+    _ = try pool.acquire();
+    try testing.expectEqual(7, pool.mask); // 0b111
+
+    frame2.release();
+    try testing.expectEqual(5, pool.mask); // 0b101
+}
+
+test "ImagePool.acquire: returns error.NoFreeImage when pool is full" {
+    var pool = testImagePool();
+    for (0..pool.entries.len) |_| _ = try pool.acquire();
+    try testing.expectEqual(pool.entries.len, @popCount(pool.mask));
+    try testing.expectError(error.NoFreeImage, pool.acquire());
 }

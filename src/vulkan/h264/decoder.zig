@@ -42,6 +42,7 @@ poc_decoder: h264.PocDecoder,
 access_unit: AccessUnit,
 pending_access_unit: PendingAccessUnit,
 
+frame_usage: vk.ImageUsageFlags,
 image_pool: ImagePool,
 timeline_sem: vk.Semaphore,
 sem_value: u64,
@@ -98,24 +99,33 @@ pub const Iterator = struct {
     }
 };
 
-/// Creates a decoder on `device`.
+pub const InitConfig = struct {
+    device: *const Device,
+    /// Image usage added to the output frames.
+    frame_usage: vk.ImageUsageFlags = .{},
+};
+
+pub const InitError = error{ OutOfHostMemory, OutOfDeviceMemory, Unknown };
+
+/// Creates a decoder on `config.device`.
 ///
 /// The video session is created on the first IDR.
-pub fn init(allocator: std.mem.Allocator, device: *const Device) !Decoder {
+pub fn init(allocator: std.mem.Allocator, config: InitConfig) InitError!Decoder {
     var dec: Decoder = .{
         .allocator = allocator,
-        .dev = device,
-        .vdev = device.dev_proxy,
+        .dev = config.device,
+        .vdev = config.device.dev_proxy,
         .session = Session.unset,
         .command_buffers = undefined,
         .command_pool = .null,
-        .image_pool = .unset,
         .timeline_sem = .null,
         .sem_value = 0,
         .reset_params = false,
         .cmd_buffer_sem = @splat(0),
         .cmd_buffer_idx = 0,
         .transfer_cmd_buffer_idx = 0,
+        .frame_usage = config.frame_usage,
+        .image_pool = .unset,
         .dpb = h264.DPB.unset,
         .poc_decoder = .init,
         .access_unit = .init,
@@ -190,7 +200,7 @@ const Caps = struct {
         caps.* = .init();
     }
 
-    fn query(allocator: std.mem.Allocator, device: *const Device, profile: *const vk.VideoProfileInfoKHR) !Caps {
+    fn query(allocator: std.mem.Allocator, device: *const Device, profile: *const vk.VideoProfileInfoKHR, frame_usage: vk.ImageUsageFlags) !Caps {
         var h264_caps: vk.VideoDecodeH264CapabilitiesKHR = .{
             .max_level_idc = .invalid,
             .field_offset_granularity = .{ .x = 0, .y = 0 },
@@ -201,7 +211,7 @@ const Caps = struct {
         video_caps.p_next = &decode_caps;
         try device.vki.getPhysicalDeviceVideoCapabilitiesKHR(device.pdev, profile, &video_caps);
 
-        var img_usage = vk.ImageUsageFlags{
+        const img_usage = vk.ImageUsageFlags{
             .video_decode_dpb_khr = true,
             .video_decode_dst_khr = decode_caps.flags.dpb_and_output_coincide_khr,
             .transfer_src = decode_caps.flags.dpb_and_output_coincide_khr,
@@ -209,10 +219,13 @@ const Caps = struct {
         const dpb_formats = try getSupportedVideoFormats(allocator, device, img_usage, profile);
         errdefer allocator.free(dpb_formats);
 
-        const dst_formats = if (decode_caps.flags.dpb_and_output_distinct_khr) blk: {
-            img_usage = vk.ImageUsageFlags{ .video_decode_dst_khr = true, .transfer_src = true };
-            break :blk try getSupportedVideoFormats(allocator, device, img_usage, profile);
-        } else &.{};
+        const dst_formats = if (decode_caps.flags.dpb_and_output_distinct_khr)
+            getSupportedVideoFormats(allocator, device, frame_usage, profile) catch |err| switch (err) {
+                error.NoSupportedVideoFormats, error.ImageUsageNotSupportedKHR => return error.UnsupportedFrameUsage,
+                else => return err,
+            }
+        else
+            &.{};
 
         return .{
             .flags = video_caps.flags,
@@ -291,7 +304,7 @@ const Session = struct {
         .sps = undefined,
     };
 
-    const InitConfig = struct {
+    const SessionInitConfig = struct {
         dev: *const Device,
         caps: Caps,
         sps: *const h264.Sps,
@@ -300,7 +313,7 @@ const Session = struct {
         region_size: u64,
     };
 
-    fn init(session: *Session, allocator: std.mem.Allocator, config: InitConfig) !void {
+    fn init(session: *Session, allocator: std.mem.Allocator, config: SessionInitConfig) !void {
         errdefer session.deinit(allocator, config.dev);
 
         session.caps = config.caps;
@@ -383,7 +396,7 @@ const Session = struct {
         return refs.subslice(0, ref_count + 1);
     }
 
-    fn createVideoSession(session: *Session, allocator: std.mem.Allocator, config: InitConfig) !void {
+    fn createVideoSession(session: *Session, allocator: std.mem.Allocator, config: SessionInitConfig) !void {
         const dpb_format = session.getSelectedDpbFormat();
         const dst_format = session.getSelectedDstFormat();
 
@@ -601,7 +614,7 @@ const Session = struct {
         });
     }
 
-    fn createDpbImages(session: *Session, allocator: std.mem.Allocator, config: InitConfig) !void {
+    fn createDpbImages(session: *Session, allocator: std.mem.Allocator, config: SessionInitConfig) !void {
         try session.ref_slots.ensureTotalCapacity(allocator, config.dpb_size);
 
         const dpb_format = session.getSelectedDpbFormat();
@@ -1136,7 +1149,7 @@ fn initVideoSession(dec: *Decoder, allocator: std.mem.Allocator, sps: *const h26
         return error.UnsupportedStream;
     }
 
-    try Session.init(&dec.session, allocator, Session.InitConfig{
+    try Session.init(&dec.session, allocator, .{
         .dev = dec.dev,
         .caps = caps,
         .pps_params = &dec.pps_params,
@@ -1157,10 +1170,12 @@ fn initVideoSession(dec: *Decoder, allocator: std.mem.Allocator, sps: *const h26
         .profile = dec.session.profile,
     };
 
+    if (!caps.decode_flags.dpb_and_output_distinct_khr) try dec.checkFrameFormat(&image_config.format);
+
     if (dec.image_pool.isUnset()) {
         dec.image_pool = .init(.{
             .device = dec.dev,
-            .usage = .{ .video_decode_dst_khr = true, .transfer_dst = true, .transfer_src = true },
+            .usage = dec.frameUsage(),
             .queue_families = &.{ dec.dev.decode_queue_family, dec.dev.transfer_queue_family },
             .image = image_config,
         });
@@ -1176,7 +1191,26 @@ fn deinitSession(dec: *Decoder) void {
 fn getCapabilities(dec: *Decoder, sps: *const h264.Sps) !Caps {
     var h264_profile, var profile = utils.h264ProfileFromSps(sps);
     profile.p_next = &h264_profile;
-    return .query(dec.allocator, dec.dev, &profile);
+    return .query(dec.allocator, dec.dev, &profile, dec.frameUsage());
+}
+
+fn frameUsage(dec: *const Decoder) vk.ImageUsageFlags {
+    return dec.frame_usage.merge(.{ .video_decode_dst_khr = true, .transfer_dst = true });
+}
+
+fn checkFrameFormat(dec: *const Decoder, format: *const vk.VideoFormatPropertiesKHR) !void {
+    var props: vk.ImageFormatProperties2 = .{ .image_format_properties = undefined };
+    dec.dev.vki.getPhysicalDeviceImageFormatProperties2(dec.dev.pdev, &.{
+        .format = format.format,
+        .type = format.image_type,
+        .tiling = format.image_tiling,
+        .usage = dec.frameUsage(),
+        .flags = format.image_create_flags,
+        .p_next = &vk.VideoProfileListInfoKHR{ .profile_count = 1, .p_profiles = &.{dec.session.profile} },
+    }, &props) catch |err| switch (err) {
+        error.FormatNotSupported, error.ImageUsageNotSupportedKHR => return error.UnsupportedFrameUsage,
+        else => return err,
+    };
 }
 
 fn getOutputFrame(dec: *Decoder, slot_index: u32) !?*Frame {

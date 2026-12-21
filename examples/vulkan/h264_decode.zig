@@ -33,7 +33,10 @@ pub fn main(init: std.process.Init) !void {
     var h264_reader = try h264.Reader.init(init.gpa, &reader.interface);
     defer h264_reader.deinit();
 
-    var decoder = try vulkan_video.h264.Decoder.init(init.gpa, &device);
+    var decoder = try vulkan_video.h264.Decoder.init(init.gpa, .{
+        .device = &device,
+        .frame_usage = .{ .transfer_src = true },
+    });
     defer decoder.deinit();
 
     var dumper: FrameDumper = undefined;
