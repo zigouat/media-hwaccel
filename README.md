@@ -1,4 +1,4 @@
-# Hardware Accelerated Media Codecs in Zig
+# Hardware Video Codecs
 
 Hardware accelerated video encoding/decoding in Zig.
 
