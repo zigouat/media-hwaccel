@@ -59,16 +59,18 @@ pub fn main(init: std.process.Init) !void {
         };
 
         var it = try decoder.decode(au, pts);
-        while (try it.next()) |frame| {
-            defer frame.release();
-            try dumper.dump(io, frame);
+        while (try it.next()) |next_frame| {
+            var frame = next_frame;
+            defer frame.unref();
+            try dumper.dump(io, &frame);
         }
     }
 
     var it = decoder.flush();
-    while (try it.next()) |frame| {
-        defer frame.release();
-        try dumper.dump(io, frame);
+    while (try it.next()) |next_frame| {
+        var frame = next_frame;
+        defer frame.unref();
+        try dumper.dump(io, &frame);
     }
 }
 

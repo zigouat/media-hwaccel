@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const vk = @import("vulkan");
+const vk = @import("media").vk;
 
 const Device = @This();
 

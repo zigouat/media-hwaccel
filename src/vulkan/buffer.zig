@@ -1,5 +1,5 @@
 const std = @import("std");
-const vk = @import("vulkan");
+const vk = @import("media").vk;
 const utils = @import("utils.zig");
 
 const Buffer = @This();

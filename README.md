@@ -42,8 +42,10 @@ defer decoder.deinit();
 
 // `access_unit` is one Annex B access unit.
 var frames = try decoder.decode(access_unit, pts);
-while (try frames.next()) |frame| {
-    defer frame.release();
-    // frame.image is ready once frame.sem reaches frame.sem_value
+while (try frames.next()) |next_frame| {
+    var frame = next_frame; // a `media.VideoFrame`
+    defer frame.unref();
+    const data = frame.getVulkanData();
+    // data.image is ready once data.sem reaches data.sem_value
 }
 ```

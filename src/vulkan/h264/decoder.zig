@@ -1,23 +1,23 @@
 //! H.264 decoder on Vulkan Video.
 //!
 //! - The decoder keeps a pointer to its `Device`, which must outlive it.
-//! - The decoder must not move after the first `decode`: frames point into its image pool.
 //! - Everything obtained from the decoder (frames, image views, GPU work on them) must be released
 //!   or finished before `deinit`, which destroys every pool image, held or not.
-//! - Teardown never fails: `deinit` and `Frame.release` return `void` and may block on the GPU.
+//! - Teardown never fails: `deinit` returns `void` and may block on the GPU.
 
 const std = @import("std");
-const vk = @import("vulkan");
+const media = @import("media");
+const vk = media.vk;
 const utils = @import("../utils.zig");
 const Device = @import("../device.zig");
 const Buffer = @import("../buffer.zig");
-const h264 = @import("media").codecs.h264;
+const h264 = media.codecs.h264;
 const ImagePool = @import("../image_pool.zig");
-const Frame = @import("../frame.zig");
 
-pub const no_pts = Frame.no_pts;
+pub const no_pts = media.no_pts;
 
 const Decoder = @This();
+const Frame = media.VideoFrame;
 
 const ring_size = 4;
 const bitstream_region_size = 256 * 1024;
@@ -57,8 +57,9 @@ pub const Iterator = struct {
 
     /// Returns the next frame, or `null` once drained.
     ///
-    /// The frame is the caller's until `Frame.release`; see `Frame` for how to access it on the GPU.
-    pub fn next(it: *Iterator) !?*Frame {
+    /// The caller owns one reference to the frame, and its storage is always `vulkan`.
+    /// See `VideoFrame.VulkanData` for how to access it on the GPU.
+    pub fn next(it: *Iterator) !?Frame {
         const dec = it.dec;
         const dpb = &dec.dpb;
         const oldest = blk: {
@@ -68,18 +69,18 @@ pub const Iterator = struct {
             };
         };
 
-        var frame: *Frame = undefined;
+        var frame: Frame = undefined;
         if (dec.session.caps.decode_flags.dpb_and_output_distinct_khr) {
             frame = dec.session.dst_images[oldest].?;
             dec.session.dst_images[oldest] = null;
         } else {
             frame = try it.dec.image_pool.acquire();
-            errdefer frame.release();
+            errdefer frame.unref();
 
             const cmd_buffer_idx = @as(usize, ring_size) + dec.transfer_cmd_buffer_idx;
             const cmd_buffer = try dec.beginCommandBuffer(cmd_buffer_idx);
-            dec.enqueueCopyCommands(cmd_buffer, &it.dec.session.dpb_images, oldest, frame);
-            try dec.submit(.{ .cmd_buffer_idx = cmd_buffer_idx, .stage = .{ .copy = true }, .frame = frame });
+            dec.enqueueCopyCommands(cmd_buffer, &it.dec.session.dpb_images, oldest, &frame);
+            try dec.submit(.{ .cmd_buffer_idx = cmd_buffer_idx, .stage = .{ .copy = true }, .frame = &frame });
             dec.transfer_cmd_buffer_idx +%= 1;
         }
 
@@ -283,7 +284,7 @@ const Session = struct {
     region_size: u64,
     dpb_images: Image,
     /// Used in distinct mode where dpb and dst images are not the same
-    dst_images: [h264.DPB.max_entries]?*Frame,
+    dst_images: [h264.DPB.max_entries]?Frame,
     ref_slots: std.MultiArrayList(VkRefSlot),
     sps: h264.Sps,
 
@@ -333,7 +334,11 @@ const Session = struct {
 
     fn deinit(session: *Session, allocator: std.mem.Allocator, device: *const Device) void {
         session.dpb_images.deinit(device.dev_proxy);
-        for (&session.dst_images) |image| if (image) |handle| handle.release();
+        for (&session.dst_images) |maybe_image| {
+            var image = maybe_image orelse continue;
+            image.unref();
+        }
+        session.dst_images = @splat(null);
 
         session.caps.deinit(allocator);
         session.buffer.deinit(device.dev_proxy);
@@ -701,9 +706,10 @@ const Session = struct {
     }
 
     fn releaseOutputFramesExcept(session: *Session, except: usize) void {
-        for (&session.dst_images, 0..) |image_handle, idx| {
+        for (&session.dst_images, 0..) |dst_image, idx| {
             if (idx == except) continue;
-            if (image_handle) |h| h.release();
+            var image = dst_image orelse continue;
+            image.unref();
             session.dst_images[idx] = null;
         }
     }
@@ -987,7 +993,7 @@ fn decodeInternal(dec: *Decoder, access_unit: []const u8, pts: i64) !bool {
     slot.pts = pts;
 
     var decode_info: PictureDecodeInfo = undefined;
-    const dst_image_view = if (dst_frame) |f| dec.image_pool.getImageView(f) else null;
+    const dst_image_view = if (dst_frame) |f| ImagePool.getImageView(f) else null;
     decode_info.fill(au, sps, &dec.session.dpb_images, dst_image_view, slot, slot_index);
 
     const ref_slots = try dec.session.buildReferenceSlots(allocator, &dec.dpb, slot_index, decode_info.pic_res_info, sps);
@@ -1159,13 +1165,16 @@ fn initVideoSession(dec: *Decoder, allocator: std.mem.Allocator, sps: *const h26
     });
 
     const crop = sps.getCropOffsets();
+    const extent = vk.Extent2D{ .width = sps.getCodedWidth(), .height = sps.getCodedHeight() };
 
     const image_config = ImagePool.ImageConfig{
         .format = dec.session.getSelectedDstFormat(),
-        .extent = vk.Extent2D{ .width = sps.getCodedWidth(), .height = sps.getCodedHeight() },
-        .visible_rect = .{
-            .offset = .{ .x = @bitCast(crop.x), .y = @bitCast(crop.y) },
-            .extent = .{ .width = sps.getWidth(), .height = sps.getHeight() },
+        .extent = extent,
+        .crop = .{
+            .top = crop.y,
+            .left = crop.x,
+            .bottom = extent.height - crop.y - sps.getHeight(),
+            .right = extent.width - crop.x - sps.getWidth(),
         },
         .profile = dec.session.profile,
     };
@@ -1215,13 +1224,12 @@ fn checkFrameFormat(dec: *const Decoder, format: *const vk.VideoFormatProperties
 
 fn getOutputFrame(dec: *Decoder, slot_index: u32) !?*Frame {
     if (!dec.session.caps.decode_flags.dpb_and_output_distinct_khr) return null;
-    const frame = try dec.image_pool.acquire();
-    dec.session.dst_images[slot_index] = frame;
-    return frame;
+    dec.session.dst_images[slot_index] = try dec.image_pool.acquire();
+    return &dec.session.dst_images[slot_index].?;
 }
 
 fn releaseOutputFrame(dec: *Decoder, frame: *Frame, slot_index: u32) void {
-    frame.release();
+    frame.unref();
     dec.session.dst_images[slot_index] = null;
 }
 
@@ -1260,22 +1268,23 @@ fn enqueueDecodeCommands(
     });
 
     if (dst_frame) |frame| {
+        const data = frame.dataAs(.vulkan);
         dec.vdev.cmdPipelineBarrier2(command_buffer, &.{
             .image_memory_barrier_count = 1,
             .p_image_memory_barriers = &.{.{
                 .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
                 .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-                .old_layout = frame.layout,
+                .old_layout = data.layout,
                 .new_layout = .video_decode_dst_khr,
                 .src_stage_mask = .{ .video_decode_khr = true },
                 .src_access_mask = .{},
                 .dst_stage_mask = .{ .video_decode_khr = true },
                 .dst_access_mask = .{ .video_decode_write_khr = true },
-                .image = frame.image,
-                .subresource_range = Frame.subresource_range,
+                .image = data.image,
+                .subresource_range = ImagePool.subresource_range,
             }},
         });
-        frame.layout = .video_decode_dst_khr;
+        data.layout = .video_decode_dst_khr;
     }
 
     dec.vdev.cmdBeginVideoCodingKHR(command_buffer, &.{
@@ -1300,20 +1309,33 @@ fn enqueueDecodeCommands(
     dec.vdev.cmdEndVideoCodingKHR(command_buffer, &.{});
 }
 
-fn enqueueCopyCommands(dec: *Decoder, command_buffer: vk.CommandBuffer, src_image: *Image, slot_index: u32, dst_image: *Frame) void {
+fn enqueueCopyCommands(dec: *Decoder, command_buffer: vk.CommandBuffer, src_image: *Image, slot_index: u32, dst_frame: *const Frame) void {
     const sps = &dec.session.sps;
+    const dst_image = dst_frame.dataAs(.vulkan);
 
     dec.vdev.cmdPipelineBarrier2(command_buffer, &.{
         .image_memory_barrier_count = 2,
         .p_image_memory_barriers = &.{
             src_image.toImageBarrier(.transfer, slot_index),
-            dst_image.toCopyMemoryBarrier(),
+            .{
+                .image = dst_image.image,
+                .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                .old_layout = .undefined,
+                .new_layout = .transfer_dst_optimal,
+                .src_stage_mask = .{ .copy = true, .video_decode_khr = true },
+                .src_access_mask = .{},
+                .dst_stage_mask = .{ .copy = true },
+                .dst_access_mask = .{ .transfer_write = true },
+                .subresource_range = ImagePool.subresource_range,
+            },
         },
     });
+    dst_image.layout = .transfer_dst_optimal;
 
     const w = sps.getCodedWidth();
     const h = sps.getCodedHeight();
-    const format_info = dst_image.format.descriptor();
+    const format_info = dst_frame.pixel_format.descriptor();
     const y: vk.Extent2D = .{ .width = w, .height = h };
     const uv = utils.chromaExtent(format_info, y);
     const regions = [3]vk.ImageCopy2{
@@ -1346,13 +1368,14 @@ fn planeCopy(plane: u2, extent: vk.Extent2D, slot_index: u32) vk.ImageCopy2 {
 const SubmitConfig = struct {
     cmd_buffer_idx: usize,
     stage: vk.PipelineStageFlags2,
-    frame: ?*Frame,
+    frame: ?*const Frame,
 };
 
 fn submit(dec: *Decoder, config: SubmitConfig) !void {
     const command_buffer = dec.command_buffers[config.cmd_buffer_idx];
     const stage = config.stage;
     const frame = config.frame;
+    const vulkan_data = if (frame) |f| f.dataAs(.vulkan) else null;
     try dec.vdev.endCommandBuffer(command_buffer);
 
     const cmd_buffer_sem_submit_info = vk.SemaphoreSubmitInfo{
@@ -1366,16 +1389,16 @@ fn submit(dec: *Decoder, config: SubmitConfig) !void {
         .command_buffer_info_count = 1,
         .p_command_buffer_infos = &.{.{ .command_buffer = command_buffer, .device_mask = 0 }},
         .wait_semaphore_info_count = if (frame != null) 1 else 0,
-        .p_wait_semaphore_infos = if (frame) |f| &.{f.semaphoreWaitInfo(stage)} else null,
+        .p_wait_semaphore_infos = if (vulkan_data) |vd| &.{vd.semaphoreWaitInfo(stage)} else null,
         .signal_semaphore_info_count = if (frame != null) 2 else 1,
-        .p_signal_semaphore_infos = if (frame) |f|
-            &.{ cmd_buffer_sem_submit_info, f.semaphoreSignalInfo(stage) }
+        .p_signal_semaphore_infos = if (vulkan_data) |vd|
+            &.{ cmd_buffer_sem_submit_info, vd.semaphoreSignalInfo(stage) }
         else
             &.{cmd_buffer_sem_submit_info},
     };
     try dec.vdev.queueSubmit2(dec.dev.decode_queue, &.{submit_info}, .null);
 
-    if (frame) |f| f.markSubmitted(f.layout);
+    if (vulkan_data) |vd| vd.markSubmitted(vd.layout);
     dec.cmd_buffer_sem[config.cmd_buffer_idx] = dec.sem_value + 1;
     dec.sem_value += 1;
 }

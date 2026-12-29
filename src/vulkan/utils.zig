@@ -1,7 +1,19 @@
-const vk = @import("vulkan");
 const media = @import("media");
+const vk = media.vk;
 const h264 = media.codecs.h264;
 const PixelFormat = media.PixelFormat;
+
+/// Returns the visible picture of a frame, in luma samples of its image.
+pub fn visibleRect(frame: *const media.VideoFrame) vk.Rect2D {
+    const crop = frame.crop;
+    return .{
+        .offset = .{ .x = @intCast(crop.left), .y = @intCast(crop.top) },
+        .extent = .{
+            .width = frame.width - crop.left - crop.right,
+            .height = frame.height - crop.top - crop.bottom,
+        },
+    };
+}
 
 pub fn chromaExtent(desc: PixelFormat.Descriptor, extent: vk.Extent2D) vk.Extent2D {
     return .{
@@ -23,6 +35,26 @@ pub fn planeAspect(plane: u2) vk.ImageAspectFlags {
         1 => .{ .plane_1 = true },
         2 => .{ .plane_2 = true },
         3 => unreachable,
+    };
+}
+
+/// Returns the format of a view of one plane, or `.undefined` if the plane doesn't exist.
+///
+/// Luma and planar chroma planes are single-component (`r8_unorm`, `r10x6_unorm_pack16`, ...),
+/// the interleaved chroma plane of a semi-planar format has two (`r8g8_unorm`, ...).
+/// Use it with `planeAspect(plane)` as the view's aspect.
+pub fn planeFormat(pixel_format: PixelFormat, plane: u2) vk.Format {
+    const desc = pixel_format.descriptor();
+    if (desc.layout == .interleaved or plane >= desc.planeCount()) return .undefined;
+
+    const two_components = desc.layout == .semi_planar and plane == 1;
+    return switch (desc.bit_depth_minus8) {
+        0 => if (two_components) .r8g8_unorm else .r8_unorm,
+        // Vulkan has 10 and 12-bit plane formats only with the samples in the high bits.
+        2 => if (!desc.msb_aligned) .undefined else if (two_components) .r10x6g10x6_unorm_2pack16 else .r10x6_unorm_pack16,
+        4 => if (!desc.msb_aligned) .undefined else if (two_components) .r12x4g12x4_unorm_2pack16 else .r12x4_unorm_pack16,
+        8 => if (two_components) .r16g16_unorm else .r16_unorm,
+        else => .undefined,
     };
 }
 
@@ -128,4 +160,25 @@ test "getVkFormat is the inverse of getPixelFormat" {
         try std.testing.expectEqual(entry[0], getVkFormat(getPixelFormat(entry[0])));
     }
     try std.testing.expectEqual(vk.Format.undefined, getVkFormat(.unknown));
+}
+
+test "planeFormat" {
+    const std = @import("std");
+    try std.testing.expectEqual(vk.Format.r8_unorm, planeFormat(.nv12, 0));
+    try std.testing.expectEqual(vk.Format.r8g8_unorm, planeFormat(.nv12, 1));
+    try std.testing.expectEqual(vk.Format.undefined, planeFormat(.nv12, 2));
+    try std.testing.expectEqual(vk.Format.r10x6g10x6_unorm_2pack16, planeFormat(.p010, 1));
+    try std.testing.expectEqual(vk.Format.r12x4_unorm_pack16, planeFormat(.yuv420p12msb, 2));
+    try std.testing.expectEqual(vk.Format.undefined, planeFormat(.yuv420p10, 0));
+}
+
+test "visibleRect: removes the crop from every edge" {
+    const std = @import("std");
+    var frame: media.VideoFrame = .unset;
+    frame.width = 352;
+    frame.height = 288;
+    frame.crop = .{ .top = 8, .left = 16, .bottom = 24, .right = 32 };
+    const rect = visibleRect(&frame);
+    try std.testing.expectEqual(vk.Offset2D{ .x = 16, .y = 8 }, rect.offset);
+    try std.testing.expectEqual(vk.Extent2D{ .width = 304, .height = 256 }, rect.extent);
 }
