@@ -1,12 +1,13 @@
 const std = @import("std");
-const vk = @import("vulkan");
+const media = @import("media");
+const vk = media.vk;
 const media_hwaccel = @import("media_hwaccel");
 
 const FrameDumper = @This();
 const Io = std.Io;
 const utils = media_hwaccel.vulkan.utils;
 const Device = media_hwaccel.vulkan.Device;
-const Frame = media_hwaccel.vulkan.Frame;
+const Frame = media.VideoFrame;
 const Buffer = media_hwaccel.vulkan.Buffer;
 
 device: *const Device,
@@ -48,33 +49,50 @@ pub fn deinit(frame_dumper: *FrameDumper, io: Io) void {
     if (frame_dumper.dir) |dir| dir.close(io);
 }
 
-pub fn dump(frame_dumper: *FrameDumper, io: Io, frame: *Frame) !void {
+pub fn dump(frame_dumper: *FrameDumper, io: Io, frame: *const Frame) !void {
     const dir = frame_dumper.dir orelse return error.NoOutputDirectory;
-    const data = try frame_dumper.readback(frame);
+    const data = try frame_dumper.readback(io, frame);
 
     var name_buf: [32]u8 = undefined;
-    const name = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.{s}", .{ frame_dumper.counter, @tagName(frame.format) });
+    const name = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.{s}", .{ frame_dumper.counter, @tagName(frame.pixel_format) });
     try dir.writeFile(io, .{ .sub_path = name, .data = data });
     frame_dumper.counter += 1;
 }
 
-pub fn readback(frame_dumper: *FrameDumper, frame: *Frame) ![]const u8 {
+/// Copies the visible picture of a frame to host memory, planes tightly packed.
+///
+/// The data is valid until the next readback.
+pub fn readback(frame_dumper: *FrameDumper, io: Io, frame: *const Frame) ![]const u8 {
     const vdev = frame_dumper.device.dev_proxy;
 
-    const visible_rect = frame.visible_rect;
-    const w = visible_rect.extent.width;
-    const h = visible_rect.extent.height;
-    const format_desc = frame.format.descriptor();
-    const uv_rect = utils.chromaRect(format_desc, visible_rect);
-    const luma_size: u64 = w * h * format_desc.bytesPerSample();
-    const u_size: u64 = uv_rect.extent.width * uv_rect.extent.height * format_desc.bytesPerSample();
-    const size = frame.getSize();
-    const regions = [3]vk.BufferImageCopy2{
-        planeRegion(.{ .plane_0 = true }, 0, visible_rect),
-        planeRegion(.{ .plane_1 = true }, luma_size, uv_rect),
-        planeRegion(.{ .plane_2 = true }, luma_size + u_size, uv_rect),
-    };
+    const visible = utils.visibleRect(frame).extent;
+    const layout = try Frame.calcFrameSize(frame.pixel_format, visible.width, visible.height, .@"1");
+    var size: u64 = 0;
+    for (layout.sizes) |plane_size| size += plane_size;
     try frame_dumper.ensureCapacity(size);
+
+    try frame_dumper.submitCopy(io, frame, layout.sizes[0..3]);
+    _ = try vdev.waitForFences(&.{frame_dumper.fence}, .true, std.math.maxInt(u64));
+    try vdev.resetFences(&.{frame_dumper.fence});
+
+    try frame_dumper.buffer.invalidate(vdev, 0, size);
+    return frame_dumper.buffer.mapped[0..size];
+}
+
+fn submitCopy(frame_dumper: *FrameDumper, io: Io, frame: *const Frame, plane_sizes: *const [3]usize) !void {
+    const vdev = frame_dumper.device.dev_proxy;
+    const data = frame.dataAs(.vulkan);
+    const format_desc = frame.pixel_format.descriptor();
+    const rect = utils.visibleRect(frame);
+    const uv_rect = utils.chromaRect(format_desc, rect);
+    const regions = [3]vk.BufferImageCopy2{
+        planeRegion(.{ .plane_0 = true }, 0, rect),
+        planeRegion(.{ .plane_1 = true }, plane_sizes[0], uv_rect),
+        planeRegion(.{ .plane_2 = true }, plane_sizes[0] + plane_sizes[1], uv_rect),
+    };
+
+    try data.lock(io);
+    defer data.unlock(io);
 
     const cmd = frame_dumper.cmd;
     try vdev.beginCommandBuffer(cmd, &.{ .flags = .{ .one_time_submit = true } });
@@ -86,17 +104,17 @@ pub fn readback(frame_dumper: *FrameDumper, frame: *Frame) ![]const u8 {
             .src_access_mask = .{},
             .dst_stage_mask = .{ .copy = true },
             .dst_access_mask = .{ .transfer_read = true },
-            .old_layout = frame.layout,
+            .old_layout = data.layout,
             .new_layout = .transfer_src_optimal,
             .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .image = frame.image,
+            .image = data.image,
             .subresource_range = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 },
         }},
     });
 
     vdev.cmdCopyImageToBuffer2(cmd, &.{
-        .src_image = frame.image,
+        .src_image = data.image,
         .src_image_layout = .transfer_src_optimal,
         .dst_buffer = frame_dumper.buffer.buffer,
         .region_count = format_desc.planeCount(),
@@ -122,19 +140,13 @@ pub fn readback(frame_dumper: *FrameDumper, frame: *Frame) ![]const u8 {
 
     try vdev.queueSubmit2(frame_dumper.device.transfer_queue, &.{.{
         .wait_semaphore_info_count = 1,
-        .p_wait_semaphore_infos = &.{frame.semaphoreWaitInfo(.{ .copy = true })},
+        .p_wait_semaphore_infos = &.{data.semaphoreWaitInfo(.{ .copy = true })},
         .command_buffer_info_count = 1,
         .p_command_buffer_infos = &.{.{ .command_buffer = cmd, .device_mask = 0 }},
         .signal_semaphore_info_count = 1,
-        .p_signal_semaphore_infos = &.{frame.semaphoreSignalInfo(.{ .copy = true })},
+        .p_signal_semaphore_infos = &.{data.semaphoreSignalInfo(.{ .copy = true })},
     }}, frame_dumper.fence);
-    frame.markSubmitted(.transfer_src_optimal);
-
-    _ = try vdev.waitForFences(&.{frame_dumper.fence}, .true, std.math.maxInt(u64));
-    try vdev.resetFences(&.{frame_dumper.fence});
-
-    try frame_dumper.buffer.invalidate(vdev, 0, size);
-    return frame_dumper.buffer.mapped[0..size];
+    data.markSubmitted(.transfer_src_optimal);
 }
 
 fn ensureCapacity(frame_dumper: *FrameDumper, size: u64) !void {

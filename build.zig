@@ -4,18 +4,16 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const vk_headers = b.dependency("vulkan_headers", .{ .target = target, .optimize = optimize });
-    const vk = b.dependency("vulkan", .{
-        .registry = vk_headers.path("registry/vk.xml"),
-        .video = vk_headers.path("registry/video.xml"),
+    const media = b.dependency("media", .{
+        .target = target,
+        .optimize = optimize,
+        .vulkan = true,
     });
-    const media = b.dependency("media", .{ .target = target, .optimize = optimize });
 
     const vulkan_mod = b.addModule("vulkan", .{
         .root_source_file = b.path("src/vulkan/vulkan.zig"),
         .target = target,
         .imports = &.{
-            .{ .name = "vulkan", .module = vk.module("vulkan-zig") },
             .{ .name = "media", .module = media.module("media") },
         },
     });
@@ -57,7 +55,6 @@ pub fn build(b: *std.Build) void {
                     .target = target,
                     .optimize = optimize,
                     .imports = &.{
-                        .{ .name = "vulkan", .module = vk.module("vulkan-zig") },
                         .{ .name = "media_hwaccel", .module = mod },
                         .{ .name = "media", .module = media.module("media") },
                     },
